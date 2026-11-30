@@ -100,14 +100,36 @@ module.exports = async (req, res) => {
     return out(res, { items, ...paging(r) });
   }
 
-  // posts (reels are shown in their own tab, so they are skipped here)
+  // posts (reels are shown in their own tab, so they are skipped here).
+  // Facebook's /posts also returns the reels, so keep reading Facebook's next pages until
+  // `limit` non-video posts are collected. Each request asks only for as many as are still
+  // missing, so no post is ever skipped between pages.
   const fields = 'id,message,created_time,permalink_url,full_picture,'
     + 'attachments{media_type,type,media,subattachments.limit(4){media}},'
     + 'reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0),shares';
-  const r = await graph(`${PAGE_ID}/posts`, { ...page, fields });
-  if (!r) return out(res, { error: 'facebook_failed' }, 502);
+  const MAX_REQUESTS = 16;
   const items = [];
-  for (const p of r.data || []) {
+  let cursor = after;
+  let more = true;
+  for (let i = 0; i < MAX_REQUESTS && more && items.length < limit; i++) {
+    const params = { limit: String(limit - items.length), fields };
+    if (cursor) params.after = cursor;
+    else if (before && i === 0) params.before = before;
+    const r = await graph(`${PAGE_ID}/posts`, params);
+    if (!r) {
+      if (i === 0) return out(res, { error: 'facebook_failed' }, 502);
+      break; // keep what was already collected; `next` still points at the failed page
+    }
+    collectPosts(r.data || [], items);
+    const p = paging(r);
+    more = !!p.next;
+    cursor = p.next || cursor;
+  }
+  return out(res, { items, next: more ? cursor : null, prev: null });
+};
+
+function collectPosts(data, items) {
+  for (const p of data) {
     const att = (p.attachments && p.attachments.data && p.attachments.data[0]) || {};
     const kind = `${att.media_type || ''} ${att.type || ''}`.toLowerCase();
     if (kind.includes('video') || kind.includes('reel')) continue;
@@ -127,5 +149,4 @@ module.exports = async (req, res) => {
       shares: p.shares?.count ?? 0,
     });
   }
-  return out(res, { items, ...paging(r) });
-};
+}
